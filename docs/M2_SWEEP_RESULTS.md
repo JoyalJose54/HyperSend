@@ -1,3 +1,5 @@
+> Historical: describes version 1. The apps now use [protocol v2](../protocol/PROTOCOL_V2.md).
+
 # HyperSend Milestone 2: Stream & Chunk Tuning Sweep Results
 
 ## 1. Executive Summary

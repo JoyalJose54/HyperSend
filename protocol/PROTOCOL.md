@@ -1,3 +1,5 @@
+> Historical: describes version 1. The apps now use [protocol v2](PROTOCOL_V2.md).
+
 # HyperSend Wire Protocol Specification (v1.0)
 
 ## 1. Network Architecture & Connection Management

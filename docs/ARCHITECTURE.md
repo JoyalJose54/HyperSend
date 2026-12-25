@@ -1,3 +1,5 @@
+> Historical: describes version 1. The apps now use [protocol v2](../protocol/PROTOCOL_V2.md).
+
 # HyperSend: High-Speed Wireless File Transfer (Android <-> Windows)
 ## Comprehensive Architecture Document & Master Plan
 

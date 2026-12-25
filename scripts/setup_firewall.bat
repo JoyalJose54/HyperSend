@@ -14,9 +14,11 @@ if %errorLevel% neq 0 (
     exit /b 1
 )
 
-echo Adding inbound rule for HyperSend (TCP 5000)...
+echo Adding inbound rule for HyperSend (TCP 5000, UDP 5001)...
 netsh advfirewall firewall delete rule name="HyperSend Direct Transfer" >nul 2>&1
-netsh advfirewall firewall add rule name="HyperSend Direct Transfer" dir=in action=allow protocol=TCP localport=5000 profile=any
+netsh advfirewall firewall add rule name="HyperSend Direct Transfer" dir=in action=allow protocol=TCP localport=5000 remoteip=localsubnet profile=any
+netsh advfirewall firewall delete rule name="HyperSend Discovery" >nul 2>&1
+netsh advfirewall firewall add rule name="HyperSend Discovery" dir=in action=allow protocol=UDP localport=5001 remoteip=localsubnet profile=any
 
 if %errorLevel% equ 0 (
     echo [SUCCESS] Firewall rule successfully added!

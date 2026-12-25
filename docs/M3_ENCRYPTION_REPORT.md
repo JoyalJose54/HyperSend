@@ -1,3 +1,5 @@
+> Historical: describes version 1. The apps now use [protocol v2](../protocol/PROTOCOL_V2.md).
+
 # HyperSend Milestone 3 & 4: Authenticated Encryption & Android Service Report
 
 ## 1. Measured Performance Under Hardware-Accelerated AES-256-GCM

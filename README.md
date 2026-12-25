@@ -1,110 +1,127 @@
 # HyperSend
 
 [![Windows](https://img.shields.io/badge/Windows-11-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://microsoft.com)
-[![Android](https://img.shields.io/badge/Android-10%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://android.com)
+[![Android](https://img.shields.io/badge/Android-11%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://android.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](LICENSE)
 
-**Fast, encrypted file transfer between an Android phone and a Windows PC over the phone's own hotspot. No internet, account or cloud.**
+**Fast, encrypted file transfer between an Android phone and a Windows PC over the phone's hotspot, shared Wi-Fi or a USB cable. No internet, account or cloud.**
 
 ## Features
 
-- **Windows app** (.NET 8, WPF) with drag and drop, and an **Android app** (Kotlin, Jetpack Compose) with a file picker.
-- **Send in both directions**, with a six-digit PIN and the device address shown on screen.
-- **Six parallel TCP streams** fed from a shared work queue, so a slow stream doesn't hold up the others.
-- **AES-256-GCM encryption** with an integrity check on every chunk and a separate key for each stream.
-- **Live speed and progress** dashboard on both devices, with a summary at the end.
-- **Background transfers on Android** through a foreground service that keeps the Wi-Fi and processor awake.
-- **Command-line tool** for benchmarks, loopback tests and checking the link.
-- **Checks on incoming data:** session and stream numbers, chunk size, file offsets, timeouts and safe file paths.
-- **Firewall setup script** for Windows.
-
-The engine library also contains tested code for resuming transfers and SHA-256 file checks. The apps don't use these yet.
+- **Windows app** (.NET 8, WPF) and **Android app** (Kotlin, Jetpack Compose). Send in both directions.
+- **Devices find each other** when both apps are open. There is no address to type.
+- **Many files at once**, saved with their own names. The PC can also send whole folders and keeps their structure.
+- **Drag and drop** on Windows. On Android, pick files or use **Share** from Gallery or any other app.
+- **Accept or decline** each transfer after comparing a six-digit code on both screens.
+- **Encrypted with new keys every time:** P-256 key exchange and AES-256-GCM.
+- **Continues where it stopped.** If a transfer is interrupted, send the same files again. Dropped connections during a transfer recover by themselves.
+- **Built-in speed test** that tries 2 to 12 parallel connections and remembers the fastest.
+- **USB tethering** is used instead of Wi-Fi when it is available.
+- **Background transfers on Android** through a foreground service.
+- **Command-line tool** to find devices, send, receive and test the speed.
 
 ## Measured speed
 
-2 GB transfers between a Samsung Galaxy S23 FE (5 GHz Wi-Fi 6 hotspot) and a Windows 11 laptop with an Intel AX211 card:
+Samsung Galaxy S23 FE hotspot (5 GHz, 80 MHz) to a Windows 11 laptop with an Intel AX211 card, 22 December 2026. All results are encrypted, and file contents were checked with SHA-256.
 
-| Direction | Not encrypted | Encrypted (AES-256-GCM) |
+| Test | Laptop on battery | Laptop on charger |
 | :--- | :---: | :---: |
-| Phone to laptop | **93.13 MB/s** | 68.62 MB/s |
-| Laptop to phone | 77.75 MB/s | **89.44 MB/s** |
+| PC to phone, 500 MB file | not measured | **78 to 102 MB/s** (5 runs, average 91) |
+| PC to phone, 1 GB file | not measured | 70 to 82 MB/s (4 runs) |
+| PC to phone, 200 small files (30 MB) | not measured | 2.7 s |
+| PC to phone, speed test | 50 to 53 MB/s | 77 to 97 MB/s |
+| Phone to PC, 1 GB file | **102 MB/s** | not measured |
+| Phone to PC, speed test | 102 to 117 MB/s | not measured |
 
-- These are single recorded runs. Wi-Fi speed changes between runs, which is why one encrypted result is higher than its unencrypted one.
-- The phone-to-laptop encrypted result was recorded before the later Android encryption improvements. It has not been measured again in this repository.
-- Raw link speed measured with `iperf3` was about 110 MB/s (phone to laptop) and 78 MB/s (laptop to phone).
-
-Details: [baseline](docs/M1_BASELINE.md), [stream tuning](docs/M2_SWEEP_RESULTS.md), [encryption](docs/M3_ENCRYPTION_REPORT.md).
-
-## What made it faster
-
-| Change | Laptop to phone |
-| :--- | :---: |
-| Four streams, each with a fixed part of the file | 48.28 MB/s |
-| Shared work queue of 2 MB chunks | 51.31 MB/s |
-| Six streams | 55.39 MB/s |
-| 4 MB receive buffer set *before* `bind()`, header and data sent together | **77.75 MB/s** |
-
-The receive buffer mattered most. TCP agrees its window size when the connection opens, so setting a larger buffer afterwards has little effect. On Android, encryption uses direct memory buffers to avoid garbage-collection pauses.
-
-```mermaid
-flowchart LR
-    F[File] --> Q[Work queue of 2 MB chunks]
-    Q --> S1[Stream 1: AES-GCM]
-    Q --> S2[Stream 2: AES-GCM]
-    Q --> S6[... Stream 6]
-    S1 --> R[Check and decrypt]
-    S2 --> R
-    S6 --> R
-    R --> W[Write at the right position]
-```
-
-More detail: [architecture](docs/ARCHITECTURE.md) and [protocol](protocol/PROTOCOL.md).
+- **Keep the laptop on its charger when sending to the phone.** On battery, Windows saves power on Wi-Fi. Plain TCP without HyperSend was just as slow (44 to 47 MB/s).
+- On the charger, the phone's storage is about as slow as the Wi-Fi: writing to it with no network ran at 82 to 115 MB/s.
+- With both ends on one PC and no Wi-Fi, the engines reached 546 to 887 MB/s.
+- HyperSend has not been compared with Quick Share on these devices.
 
 ## Use it
 
-**Phone hotspot settings for the best speed (Samsung):** 5 GHz band, "Support Wi-Fi 6" on, power saving off, Wi-Fi sharing off. Then connect the PC to the hotspot.
+1. Open HyperSend on both devices.
+2. Connect the PC to the phone's hotspot, or put both on the same Wi-Fi.
+3. On the PC, add files and click **Send**. On the phone, open **Send**, tap **Select files**, then tap the PC.
+4. Check that both screens show the same six-digit code, then tap **Accept**.
+
+Files are saved in `Downloads/HyperSend`.
+
+**For the best speed:** set the phone's hotspot to 5 GHz, turn on "Support Wi-Fi 6", turn off power saving and Wi-Fi sharing, and keep the devices close together. Run **Speed test** once from each device. For USB, use a USB 3 cable and turn on USB tethering.
+
+If the phone can't send to the PC, run `scripts\setup_firewall.bat` as administrator.
+
+## Install
 
 **Windows** (needs the [.NET 8 SDK](https://dotnet.microsoft.com/download))
 
 ```powershell
 git clone https://github.com/JoyalJose54/HyperSend.git
 cd HyperSend
-dotnet run -c Release --project windows/HyperSend.UI
+dotnet publish windows/HyperSend.UI -c Release -o bin
+dotnet publish windows/HyperSend.Benchmark -c Release -o bin
+.\hypersend-ui.bat
 ```
 
-If the phone can't reach the PC, run `scripts\setup_firewall.bat` as administrator.
-
-**Android** (10 or newer)
+**Android** (11 or newer)
 
 ```powershell
 cd android
-.\gradlew assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+.\gradlew assembleRelease
+adb install -r app/build/outputs/apk/release/app-release.apk
 ```
 
-**Send a file:** open the receiving device first and note its PIN and address. On the sender, choose the files, enter the PIN and connect. Received files go to `Downloads/HyperSend`.
-
-**Command line**
+**Command line** (after the Windows steps)
 
 ```powershell
-dotnet run -c Release --project windows/HyperSend.Benchmark -- discover
-dotnet run -c Release --project windows/HyperSend.Benchmark -- server --streams 6 --pin 123456
-dotnet run -c Release --project windows/HyperSend.Benchmark -- client --ip auto --streams 6 --pin 123456 --bytes 2GB
+.\hypersend discover
+.\hypersend receive
+.\hypersend send "C:\path\to\folder"
+.\hypersend speedtest
 ```
+
+## How it works
+
+```mermaid
+flowchart LR
+    F[Files and folders] --> Q[1 MB chunks]
+    Q --> S1[Connection 1: AES-GCM]
+    Q --> S2[Connection 2: AES-GCM]
+    Q --> S3[... up to 16]
+    S1 --> R[Check and decrypt]
+    S2 --> R
+    S3 --> R
+    R --> I[Hidden incoming folder]
+    I -->|every chunk arrived| D[Downloads/HyperSend]
+```
+
+All files are treated as one continuous range, so small files share chunks and don't slow the transfer. The receiver confirms each chunk, and only the missing ones are sent again.
+
+Details: [protocol](protocol/PROTOCOL_V2.md) and [architecture](docs/ARCHITECTURE.md). The [baseline](docs/M1_BASELINE.md), [tuning](docs/M2_SWEEP_RESULTS.md) and [encryption](docs/M3_ENCRYPTION_REPORT.md) reports describe version 1.
+
+## Security
+
+- Each transfer creates new keys, and each connection and direction has its own.
+- **Compare the six-digit code before accepting.** That is what rules out someone in the middle.
+- File names from the other device can't leave the download folder.
+- The firewall script allows connections only from the local network.
+- The design has not been reviewed by an independent security expert.
 
 ## Tests
 
 ```powershell
 dotnet test windows/HyperSend.Tests
+cd android; .\gradlew testDebugUnitTest
 ```
 
-The Windows suite covers the transfer engine, encryption, tampered and oversized data, path safety, bundling and resume code. The last recorded run passed 48 of 48. Android has its own unit tests in `android/app/src/test`.
+They cover names and folders, resuming, cancelling, dropped and corrupted connections, unsafe paths, encryption and the speed test.
 
 ## Known limitations
 
-- Received files are saved as `HyperSend_<date>.dat`, so rename them afterwards. Send one file at a time.
-- Folders are packed for sending but not unpacked by the receiving app.
-- **Security:** the key comes only from the six-digit PIN and a fixed salt, and repeated transfers with the same PIN reuse keys. This is fine for trying the app on your own hotspot, but don't use it for sensitive files or on shared networks.
+- Both apps must be open to find each other.
+- One transfer runs at a time.
+- On Android, cancelling a transfer can occasionally show a connection error instead of "cancelled".
+- Version 2 can't exchange files with version 1. The old engine is still in the code for reference, but the apps don't use it.
 
 ## Project structure
 
@@ -112,11 +129,11 @@ The Windows suite covers the transfer engine, encryption, tampered and oversized
 HyperSend/
 ├── android/                   # Kotlin and Jetpack Compose app
 ├── windows/
-│   ├── HyperSend.Core/        # Transfer and encryption engine
+│   ├── HyperSend.Core/        # Transfer engine (Session/ is version 2)
 │   ├── HyperSend.UI/          # WPF desktop app
 │   ├── HyperSend.Benchmark/   # Command-line tool
 │   └── HyperSend.Tests/       # xUnit tests
-├── protocol/                  # Protocol and shared test vectors
+├── protocol/                  # Protocol descriptions
 ├── docs/                      # Architecture and measurements
 └── scripts/                   # Firewall setup
 ```

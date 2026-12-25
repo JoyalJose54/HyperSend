@@ -36,7 +36,8 @@ class TransferForegroundService : Service() {
             val intent = Intent(context, TransferForegroundService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            // The app may have gone to the background; the service is then stopped directly.
+            runCatching { context.startService(intent) }.onFailure { context.stopService(intent) }
         }
     }
 
@@ -54,9 +55,9 @@ class TransferForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        val notification = buildNotification("HyperSend Transfer Active", "Maintaining high-speed Wi-Fi 6 radio link")
+        val notification = buildNotification("HyperSend", "Transferring files")
         startForeground(NOTIFICATION_ID, notification)
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun acquireLocks() {
@@ -64,7 +65,7 @@ class TransferForegroundService : Service() {
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "hypersend:transfer_wake").apply {
             setReferenceCounted(false)
-            acquire(10 * 60 * 1000L) // 10 minutes timeout safety
+            acquire(6 * 60 * 60 * 1000L) // released when the transfer ends; this only covers a crash
         }
 
         // 2. High-Performance WifiLock to prevent Wi-Fi power save throttling

@@ -1,678 +1,201 @@
-using System;
-using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
-using System.Linq;
-using System.Net;
-using System.Net.NetworkInformation;
-using System.Threading;
-using System.Threading.Tasks;
+using System.Text.Json;
 using System.Windows;
-using System.Windows.Input;
-using System.Windows.Media;
-using System.Windows.Media.Animation;
-using System.Windows.Shapes;
-using System.Windows.Threading;
+using System.Windows.Controls;
 using HyperSend.Core;
+using HyperSend.Core.Session;
 using Microsoft.Win32;
-using IOPath = System.IO.Path;
 
-namespace HyperSend.UI
+namespace HyperSend.UI;
+
+public sealed record FileRow(string Path, string Name, string Size);
+public sealed record PeerRow(Peer Peer) { public string Name => Peer.Name; public string Detail => $"{Peer.Host} over {Peer.Link}"; }
+
+public sealed class Settings
 {
-    // ─────────────────────────────────────────────
-    // Simple file item model for the ListView
-    // ─────────────────────────────────────────────
-    public class TransferItem
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public string SaveDir { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "HyperSend");
+    /// <summary>Set by the speed test.</summary>
+    public int Streams { get; set; } = Proto.DefaultStreams;
+    private static string File_ => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "HyperSend", "settings.json");
+    public static Settings Load() { try { return JsonSerializer.Deserialize<Settings>(File.ReadAllText(File_)) ?? new(); } catch { return new(); } }
+    public void Save() { try { Directory.CreateDirectory(Path.GetDirectoryName(File_)!); File.WriteAllText(File_, JsonSerializer.Serialize(this)); } catch { } }
+}
+
+public partial class MainWindow : Window, IReceiverEvents
+{
+    private readonly Settings _set = Settings.Load(); private readonly ObservableCollection<FileRow> _files = new();
+    private readonly CancellationTokenSource _life = new(); private ReceiverServer? _server; private Discovery? _discovery;
+    private CancellationTokenSource? _sending; private TaskCompletionSource<bool>? _answer; private bool _busy, _receiving;
+
+    public MainWindow()
     {
-        public string Icon { get; set; } = "📄";
-        public string Name { get; set; } = string.Empty;
-        public string FullPath { get; set; } = string.Empty;
-        public bool IsDirectory { get; set; }
-        public long FileSize { get; set; }
-        public string DisplaySize { get; set; } = string.Empty;
-        public string Status { get; set; } = "Ready";
+        InitializeComponent(); _set.Save(); FileList.ItemsSource = _files; ShowSaveDir();
+        try { _server = new ReceiverServer(() => _set.SaveDir, this); }
+        catch (Exception) { TxtVisible.Text = "Cannot receive: port 5000 is in use"; }
+        _discovery = new Discovery(_set.Id, Environment.MachineName, "pc", _server?.Port ?? 0);
+        if (_server != null) TxtVisible.Text = _discovery.Visible ? $"Visible as {Environment.MachineName}" : "Not visible: port 5001 is in use";
+        Loaded += (_, _) => { _ = Watch(); };
     }
 
-    public partial class MainWindow : Window
+    private async Task Watch()
     {
-        // ─────────────────────────────────────────────
-        // State machine
-        // ─────────────────────────────────────────────
-        private enum AppState { Idle, PairingReceiver, PairingSender, Transferring, Complete }
-        private AppState _state = AppState.Idle;
-        private bool _isSender;
-
-        // ─────────────────────────────────────────────
-        // Core fields
-        // ─────────────────────────────────────────────
-        private static readonly byte[] _defaultSalt = new byte[16] {
-            0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A,
-            0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A
-        };
-
-        private readonly ObservableCollection<TransferItem> _items = new();
-        private CancellationTokenSource? _transferCts;
-        private string _saveDirectory;
-
-        // Transfer result captured for CompletePanel
-        private double _finalAvgMBps;
-        private long _finalTotalBytes;
-        private double _finalElapsedSec;
-
-        // Arc geometry constants
-        private const double ArcRadius = 110.0;
-        private const double ArcCenterX = 140.0;
-        private const double ArcCenterY = 140.0;
-
-        // Progress bar container width (synced to border width in XAML)
-        private double _progressBarContainerWidth = 520.0;
-
-        // Storyboards (looked up after InitializeComponent)
-        private Storyboard? _pulseStoryboard;
-
-        // ─────────────────────────────────────────────
-        // Constructor
-        // ─────────────────────────────────────────────
-        public MainWindow()
-        {
-            InitializeComponent();
-
-            FileList.ItemsSource = _items;
-
-            string downloads = IOPath.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
-            _saveDirectory = IOPath.Combine(downloads, "HyperSend");
-
-            // Set hostname badge
-            TxtHostname.Text = System.Net.Dns.GetHostName();
-            TxtDevicePcName.Text = System.Net.Dns.GetHostName();
-
-            // Start link health refresh
-            RefreshLinkHealth();
-            var linkTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(8) };
-            linkTimer.Tick += (_, _) => RefreshLinkHealth();
-            linkTimer.Start();
-
-            // Start idle pulse animation
-            Loaded += (_, _) =>
-            {
-                _pulseStoryboard = (Storyboard)Resources["PulseAnimation"];
-                _pulseStoryboard?.Begin();
-
-                // Draw the background arc (static full circle)
-                DrawBackgroundArc();
-                // Start at 0
-                UpdateProgressArc(0);
-            };
-        }
-
-        // ─────────────────────────────────────────────
-        // Network / Link Health
-        // ─────────────────────────────────────────────
-        private void RefreshLinkHealth()
-        {
-            Task.Run(() =>
-            {
-                try
-                {
-                    var health = NetworkDiscovery.QueryLinkHealth();
-                    var gw = NetworkDiscovery.GetPhoneHotspotGatewayIp();
-                    string localIp = GetLocalIp();
-
-                    Dispatcher.Invoke(() =>
-                    {
-                        if (health.IsOptimal5GHzAx)
-                        {
-                            StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0x66, 0xBB, 0x6A));
-                            TxtLinkStatus.Text = $"5 GHz Wi-Fi 6  ·  {health.Band}  ·  {health.TransmitRateMbps:F0} Mbps";
-                        }
-                        else if (!string.IsNullOrWhiteSpace(health.Ssid) && health.Ssid != "Unknown")
-                        {
-                            StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xF5, 0xA6, 0x23));
-                            TxtLinkStatus.Text = $"{health.Band}  {health.RadioType}  (not Wi-Fi 6)";
-                        }
-                        else
-                        {
-                            StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xEF, 0x53, 0x50));
-                            TxtLinkStatus.Text = "No Wi-Fi link detected";
-                        }
-
-                        TxtLocalIp.Text = localIp;
-
-                        // Auto-fill phone IP if TextBox is empty
-                        if (string.IsNullOrWhiteSpace(TxtPhoneIp.Text) && gw != null)
-                            TxtPhoneIp.Text = gw.ToString();
-                    });
-                }
-                catch { }
-            });
-        }
-
-        private static string GetLocalIp()
+        while (!_life.IsCancellationRequested)
         {
             try
             {
-                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                if (!_busy)
                 {
-                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
-                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
-                    foreach (var ua in ni.GetIPProperties().UnicastAddresses)
-                    {
-                        if (ua.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-                            return ua.Address.ToString();
-                    }
+                    var link = await Task.Run(NetworkDiscovery.QueryLinkHealth); var peers = await _discovery!.ScanAsync(1200, _life.Token);
+                    TxtLink.Text = Describe(link);
+                    var rows = peers.Select(p => new PeerRow(p)).ToList();
+                    if (PeerList.ItemsSource is not List<PeerRow> old || !old.SequenceEqual(rows)) PeerList.ItemsSource = rows;
+                    TxtSearching.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
                 }
+                await Task.Delay(1500, _life.Token);
             }
-            catch { }
-            return "";
-        }
-
-        // ─────────────────────────────────────────────
-        // Panel / State transitions
-        // ─────────────────────────────────────────────
-        private void ShowPanel(AppState newState)
-        {
-            _state = newState;
-
-            // Hide all panels first
-            IdlePanel.Visibility = Visibility.Collapsed;
-            PairingPanel.Visibility = Visibility.Collapsed;
-            TransferPanel.Visibility = Visibility.Collapsed;
-            CompletePanel.Visibility = Visibility.Collapsed;
-
-            switch (newState)
-            {
-                case AppState.Idle:
-                    IdlePanel.Visibility = Visibility.Visible;
-                    _pulseStoryboard?.Begin();
-                    break;
-
-                case AppState.PairingReceiver:
-                    PairingPanel.Visibility = Visibility.Visible;
-                    TxtPairingTitle.Text = "Waiting for Connection";
-                    ReceiverSubPanel.Visibility = Visibility.Visible;
-                    SenderSubPanel.Visibility = Visibility.Collapsed;
-                    string pin = GeneratePin();
-                    TxtPinDisplay.Text = pin;
-                    TxtReceiverPcIp.Text = $"PC IP: {GetLocalIp()}";
-                    break;
-
-                case AppState.PairingSender:
-                    PairingPanel.Visibility = Visibility.Visible;
-                    TxtPairingTitle.Text = "Connect to Phone";
-                    ReceiverSubPanel.Visibility = Visibility.Collapsed;
-                    SenderSubPanel.Visibility = Visibility.Visible;
-                    // Auto-detect phone IP
-                    if (string.IsNullOrWhiteSpace(TxtPhoneIp.Text))
-                    {
-                        var gw = NetworkDiscovery.GetPhoneHotspotGatewayIp();
-                        if (gw != null) TxtPhoneIp.Text = gw.ToString();
-                    }
-                    break;
-
-                case AppState.Transferring:
-                    TransferPanel.Visibility = Visibility.Visible;
-                    // Set roles
-                    if (_isSender)
-                    {
-                        TxtPcRole.Text = "SENDING";
-                        TxtPcRole.Foreground = new SolidColorBrush(Color.FromRgb(0x4F, 0xC3, 0xF7));
-                        PcRoleBadge.Background = new SolidColorBrush(Color.FromArgb(0x1A, 0x25, 0x63, 0xEB));
-                        TxtPhoneRole.Text = "RECEIVING";
-                        TxtPhoneRole.Foreground = new SolidColorBrush(Color.FromRgb(0x26, 0xC6, 0xDA));
-                        PhoneRoleBadge.Background = new SolidColorBrush(Color.FromArgb(0x1A, 0x26, 0xC6, 0xDA));
-                        TxtTargetLabel.Text = "🎯 Target: ≥65 MB/s (PC→Phone)";
-                    }
-                    else
-                    {
-                        TxtPcRole.Text = "RECEIVING";
-                        TxtPcRole.Foreground = new SolidColorBrush(Color.FromRgb(0x26, 0xC6, 0xDA));
-                        PcRoleBadge.Background = new SolidColorBrush(Color.FromArgb(0x1A, 0x26, 0xC6, 0xDA));
-                        TxtPhoneRole.Text = "SENDING";
-                        TxtPhoneRole.Foreground = new SolidColorBrush(Color.FromRgb(0x4F, 0xC3, 0xF7));
-                        PhoneRoleBadge.Background = new SolidColorBrush(Color.FromArgb(0x1A, 0x25, 0x63, 0xEB));
-                        TxtTargetLabel.Text = "🎯 Target: ≥90 MB/s (Phone→PC)";
-                    }
-                    TxtTargetStatus.Text = "";
-                    // Start flow dot animations
-                    StartFlowAnimations();
-                    // Reset arc
-                    UpdateProgressArc(0);
-                    break;
-
-                case AppState.Complete:
-                    CompletePanel.Visibility = Visibility.Visible;
-                    // Fill summary
-                    TxtCompleteSpeed.Text = $"{_finalAvgMBps:F1} MB/s";
-                    TxtCompleteSize.Text = FormatBytes(_finalTotalBytes);
-                    TxtCompleteTime.Text = $"{_finalElapsedSec:F1}s";
-                    double targetThreshold = _isSender ? 65.0 : 90.0;
-                    TrophyBadge.Visibility = _finalAvgMBps >= targetThreshold
-                        ? Visibility.Visible : Visibility.Collapsed;
-                    break;
-            }
-        }
-
-        // ─────────────────────────────────────────────
-        // Idle panel buttons
-        // ─────────────────────────────────────────────
-        private void BtnSendToPhone_Click(object sender, RoutedEventArgs e)
-        {
-            _isSender = true;
-            ShowPanel(AppState.PairingSender);
-        }
-
-        private void BtnReceiveFromPhone_Click(object sender, RoutedEventArgs e)
-        {
-            _isSender = false;
-            ShowPanel(AppState.PairingReceiver);
-            // Start listening in background
-            StartReceiverPairing();
-        }
-
-        // ─────────────────────────────────────────────
-        // Pairing panel
-        // ─────────────────────────────────────────────
-        private void BtnPairingBack_Click(object sender, RoutedEventArgs e)
-        {
-            _transferCts?.Cancel();
-            ShowPanel(AppState.Idle);
-        }
-
-        private string GeneratePin()
-        {
-            var rng = new Random();
-            return rng.Next(100000, 999999).ToString();
-        }
-
-        // ─────────────────────────────────────────────
-        // Sender connect & send
-        // ─────────────────────────────────────────────
-        private async void BtnConnectAndSend_Click(object sender, RoutedEventArgs e)
-        {
-            string ip = TxtPhoneIp.Text.Trim();
-            if (string.IsNullOrEmpty(ip))
-            {
-                MessageBox.Show("Please enter the phone IP address.", "IP Required",
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
-
-            string pin = TxtPin.Text.Trim();
-            if (pin.Length != 6 || !pin.All(char.IsDigit))
-            {
-                MessageBox.Show("Please enter the 6-digit PIN shown on the phone.", "PIN Required",
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
-
-            if (_items.Count == 0)
-            {
-                _items.Add(new TransferItem
-                {
-                    Name = "High-Speed Benchmark Stream (2 GB)",
-                    FileSize = 2L * 1024 * 1024 * 1024,
-                    DisplaySize = "2.0 GB",
-                    FullPath = "",
-                    IsDirectory = false,
-                    Icon = "⚡",
-                    Status = "Ready"
-                });
-            }
-
-            _transferCts = new CancellationTokenSource();
-            ShowPanel(AppState.Transferring);
-
-            try
-            {
-                byte[] sessionKey = CryptoEngine.DerivePinKey(pin, _defaultSalt);
-                ThroughputMeter? lastMeter = null;
-
-                var progress = new Progress<TransferProgress>(p => Dispatcher.Invoke(() => UpdateTransferUI(p)));
-
-                foreach (var item in _items)
-                {
-                    TxtCurrentFile.Text = item.Name;
-
-                    if (item.IsDirectory)
-                    {
-                        var (largeFiles, bundles) = BundlePacker.ScanDirectory(item.FullPath);
-                        foreach (var bundle in bundles)
-                        {
-                            byte[] packed = await BundlePacker.PackBundleAsync(bundle, _transferCts.Token);
-                            string tempPath = IOPath.GetTempFileName();
-                            try
-                            {
-                                await File.WriteAllBytesAsync(tempPath, packed, _transferCts.Token);
-                                var client = new EncryptedChunkedSender(ip, NetworkConfig.DefaultPort,
-                                    sessionKey, 1L, 6, NetworkConfig.DefaultChunkSize);
-                                lastMeter = await client.RunSenderAsync(tempPath, packed.Length,
-                                    progress, _transferCts.Token);
-                            }
-                            finally { if (File.Exists(tempPath)) File.Delete(tempPath); }
-                        }
-                        foreach (var large in largeFiles)
-                        {
-                            var client = new EncryptedChunkedSender(ip, NetworkConfig.DefaultPort,
-                                sessionKey, 1L, 6, NetworkConfig.DefaultChunkSize);
-                            lastMeter = await client.RunSenderAsync(large.AbsoluteSourcePath,
-                                large.FileSize, progress, _transferCts.Token);
-                        }
-                    }
-                    else
-                    {
-                        var client = new EncryptedChunkedSender(ip, NetworkConfig.DefaultPort,
-                            sessionKey, 1L, 6, NetworkConfig.DefaultChunkSize);
-                        string? filePath = string.IsNullOrEmpty(item.FullPath) ? null : item.FullPath;
-                        lastMeter = await client.RunSenderAsync(filePath, item.FileSize,
-                            progress, _transferCts.Token);
-                    }
-                }
-
-                if (lastMeter != null)
-                {
-                    var (avg, _, total, elapsed) = lastMeter.GetSummary();
-                    _finalAvgMBps = avg;
-                    _finalTotalBytes = total;
-                    _finalElapsedSec = elapsed;
-                }
-                ShowPanel(AppState.Complete);
-            }
-            catch (OperationCanceledException)
-            {
-                ShowPanel(AppState.Idle);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show($"Transfer failed: {ex.Message}", "Error",
-                    MessageBoxButton.OK, MessageBoxImage.Error);
-                ShowPanel(AppState.PairingSender);
-            }
-            finally
-            {
-                _transferCts = null;
-            }
-        }
-
-        // ─────────────────────────────────────────────
-        // Receiver pairing + transfer
-        // ─────────────────────────────────────────────
-        private void StartReceiverPairing()
-        {
-            // The PIN is already displayed. We pick it up when the sender connects.
-            // We'll prompt for PIN confirmation (the user manually checks it matches).
-            // Then start listening.
-            string pin = TxtPinDisplay.Text;
-            if (pin.Length != 6) return;
-
-            _transferCts = new CancellationTokenSource();
-
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    byte[] sessionKey = CryptoEngine.DerivePinKey(pin, _defaultSalt);
-
-                    Directory.CreateDirectory(_saveDirectory);
-                    string dest = IOPath.Combine(_saveDirectory,
-                        $"HyperSend_{DateTime.Now:yyyyMMdd_HHmmss}.dat");
-
-                    var receiver = new EncryptedChunkedReceiver(sessionKey, 1L,
-                        NetworkConfig.DefaultPort, 6);
-
-                    var progress = new Progress<TransferProgress>(p =>
-                        Dispatcher.Invoke(() => UpdateTransferUI(p)));
-
-                    var meter = await receiver.RunReceiverAsync(dest, 0,
-                        NetworkConfig.DefaultChunkSize, progress, _transferCts.Token);
-
-                    var (avg, _, total, elapsed) = meter.GetSummary();
-                    _finalAvgMBps = avg;
-                    _finalTotalBytes = total;
-                    _finalElapsedSec = elapsed;
-
-                    Dispatcher.Invoke(() => ShowPanel(AppState.Complete));
-                }
-                catch (OperationCanceledException)
-                {
-                    Dispatcher.Invoke(() => ShowPanel(AppState.Idle));
-                }
-                catch (Exception ex)
-                {
-                    Dispatcher.Invoke(() =>
-                    {
-                        MessageBox.Show($"Receiver error: {ex.Message}", "Error",
-                            MessageBoxButton.OK, MessageBoxImage.Error);
-                        ShowPanel(AppState.Idle);
-                    });
-                }
-                finally
-                {
-                    _transferCts = null;
-                }
-            });
-        }
-
-        // ─────────────────────────────────────────────
-        // Transfer UI update (called from Progress<T>)
-        // ─────────────────────────────────────────────
-        private void UpdateTransferUI(TransferProgress p)
-        {
-            if (_state != AppState.Transferring && p.BytesTransferred > 0)
-            {
-                ShowPanel(AppState.Transferring);
-            }
-
-            double fraction = p.TotalBytes > 0
-                ? Math.Clamp((double)p.BytesTransferred / p.TotalBytes, 0.0, 1.0)
-                : 0.0;
-
-            // Arc
-            UpdateProgressArc(fraction);
-
-            // Center text
-            TxtLiveSpeed.Text = $"{p.CurrentMBps:F1}";
-            TxtProgressPct.Text = $"{p.Percentage:F1}%";
-
-            // Stats
-            TxtAvgSpeed.Text = $"{p.AverageMBps:F1} MB/s";
-            TxtTransferred.Text = FormatBytes(p.BytesTransferred);
-
-            if (p.CurrentMBps > 0.5 && p.TotalBytes > 0)
-            {
-                double remaining = (p.TotalBytes - p.BytesTransferred) / (1024.0 * 1024.0);
-                double eta = remaining / p.CurrentMBps;
-                TxtEta.Text = eta < 60 ? $"{eta:F0}s" : $"{eta / 60:F1}m";
-            }
-            else
-            {
-                TxtEta.Text = "--";
-            }
-
-            // Linear progress bar fill
-            double containerWidth = ProgressBarFill.ActualWidth > 0
-                ? ((System.Windows.FrameworkElement)ProgressBarFill.Parent).ActualWidth
-                : _progressBarContainerWidth;
-            ProgressBarFill.Width = containerWidth * fraction;
-
-            // Target status
-            double threshold = _isSender ? 65.0 : 90.0;
-            if (p.AverageMBps >= threshold)
-            {
-                TxtTargetStatus.Text = $"✅ Exceeding target ({p.AverageMBps:F1} MB/s)";
-                TxtTargetStatus.Foreground = new SolidColorBrush(Color.FromRgb(0x66, 0xBB, 0x6A));
-            }
-            else
-            {
-                TxtTargetStatus.Text = $"⚠ {p.AverageMBps:F1} MB/s (below target)";
-                TxtTargetStatus.Foreground = new SolidColorBrush(Color.FromRgb(0xF5, 0xA6, 0x23));
-            }
-        }
-
-        // ─────────────────────────────────────────────
-        // Arc drawing
-        // ─────────────────────────────────────────────
-        private void DrawBackgroundArc()
-        {
-            // Draw a full 360° circle as background track
-            double r = ArcRadius;
-            double cx = ArcCenterX;
-            double cy = ArcCenterY;
-
-            // Use a nearly-full arc (359.99°) so it renders as full circle
-            double endAngle = -Math.PI / 2 + 2 * Math.PI * 0.9999;
-            double x1 = cx + r * Math.Cos(-Math.PI / 2);
-            double y1 = cy + r * Math.Sin(-Math.PI / 2);
-            double x2 = cx + r * Math.Cos(endAngle);
-            double y2 = cy + r * Math.Sin(endAngle);
-
-            var seg = new ArcSegment(new Point(x2, y2), new Size(r, r), 0,
-                true, SweepDirection.Clockwise, true);
-            var fig = new PathFigure(new Point(x1, y1), new[] { seg }, false);
-            ArcBackground.Data = new PathGeometry(new[] { fig });
-        }
-
-        private void UpdateProgressArc(double progressFraction)
-        {
-            progressFraction = Math.Clamp(progressFraction, 0.0, 0.9999);
-
-            double r = ArcRadius;
-            double cx = ArcCenterX;
-            double cy = ArcCenterY;
-
-            double startAngle = -Math.PI / 2;
-            double endAngle = startAngle + 2 * Math.PI * progressFraction;
-
-            double x1 = cx + r * Math.Cos(startAngle);
-            double y1 = cy + r * Math.Sin(startAngle);
-            double x2 = cx + r * Math.Cos(endAngle);
-            double y2 = cy + r * Math.Sin(endAngle);
-
-            if (progressFraction < 0.001)
-            {
-                // Don't draw tiny arcs — just clear
-                ProgressArcPath.Data = null;
-                return;
-            }
-
-            bool isLargeArc = progressFraction > 0.5;
-            var arcSeg = new ArcSegment(new Point(x2, y2), new Size(r, r), 0,
-                isLargeArc, SweepDirection.Clockwise, true);
-            var pathFig = new PathFigure(new Point(x1, y1), new[] { arcSeg }, false);
-            ProgressArcPath.Data = new PathGeometry(new[] { pathFig });
-        }
-
-        // ─────────────────────────────────────────────
-        // Flow dot animations (TransferPanel)
-        // ─────────────────────────────────────────────
-        private void StartFlowAnimations()
-        {
-            foreach (string key in new[] {
-                "FlowDot1Anim","FlowDot2Anim","FlowDot3Anim","FlowDot4Anim","FlowDot5Anim"})
-            {
-                ((Storyboard)Resources[key]).Begin();
-            }
-        }
-
-        // ─────────────────────────────────────────────
-        // Cancel transfer
-        // ─────────────────────────────────────────────
-        private void BtnCancelTransfer_Click(object sender, RoutedEventArgs e)
-        {
-            _transferCts?.Cancel();
-            // ShowPanel(Idle) will be called in the finally block of the async task
-        }
-
-        // ─────────────────────────────────────────────
-        // Complete panel — Done button
-        // ─────────────────────────────────────────────
-        private void BtnDone_Click(object sender, RoutedEventArgs e)
-        {
-            _items.Clear();
-            ShowPanel(AppState.Idle);
-        }
-
-        // ─────────────────────────────────────────────
-        // Drag & Drop + File management
-        // ─────────────────────────────────────────────
-        private void Window_DragOver(object sender, DragEventArgs e)
-        {
-            e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop)
-                ? DragDropEffects.Copy : DragDropEffects.None;
-            e.Handled = true;
-        }
-
-        private void Window_Drop(object sender, DragEventArgs e)
-        {
-            if (e.Data.GetDataPresent(DataFormats.FileDrop))
-            {
-                var files = (string[])e.Data.GetData(DataFormats.FileDrop);
-                AddPaths(files);
-
-                // If we're on idle, switch to sender pairing
-                if (_state == AppState.Idle)
-                {
-                    _isSender = true;
-                    ShowPanel(AppState.PairingSender);
-                }
-            }
-        }
-
-        private void DropZone_MouseDown(object sender, MouseButtonEventArgs e)
-        {
-            BtnAddFiles_Click(sender, e);
-        }
-
-        private void BtnAddFiles_Click(object sender, RoutedEventArgs e)
-        {
-            var dlg = new OpenFileDialog { Multiselect = true, Title = "Select files to send" };
-            if (dlg.ShowDialog() == true) AddPaths(dlg.FileNames);
-        }
-
-        private void BtnClearFiles_Click(object sender, RoutedEventArgs e)
-        {
-            _items.Clear();
-        }
-
-        private void AddPaths(string[] paths)
-        {
-            foreach (var p in paths)
-            {
-                if (Directory.Exists(p))
-                {
-                    long dirSize = 0;
-                    try { dirSize = new DirectoryInfo(p)
-                        .EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length); }
-                    catch { }
-                    _items.Add(new TransferItem
-                    {
-                        Icon = "📁", Name = IOPath.GetFileName(p), FullPath = p,
-                        IsDirectory = true, FileSize = dirSize,
-                        DisplaySize = FormatBytes(dirSize), Status = "Folder"
-                    });
-                }
-                else if (File.Exists(p))
-                {
-                    var fi = new FileInfo(p);
-                    _items.Add(new TransferItem
-                    {
-                        Icon = "📄", Name = fi.Name, FullPath = p,
-                        IsDirectory = false, FileSize = fi.Length,
-                        DisplaySize = FormatBytes(fi.Length), Status = "Ready"
-                    });
-                }
-            }
-        }
-
-        // ─────────────────────────────────────────────
-        // Utility
-        // ─────────────────────────────────────────────
-        private static string FormatBytes(long bytes)
-        {
-            if (bytes < 1024) return $"{bytes} B";
-            if (bytes < 1024 * 1024) return $"{bytes / 1024.0:F1} KB";
-            if (bytes < 1024L * 1024L * 1024L) return $"{bytes / (1024.0 * 1024.0):F1} MB";
-            return $"{bytes / (1024.0 * 1024.0 * 1024.0):F2} GB";
+            catch (OperationCanceledException) { return; }
+            catch (Exception e) { Debug.WriteLine(e); await Task.Delay(1500); }
         }
     }
+
+    private static string Describe(LinkHealthInfo l)
+    {
+        if (l.Ssid == "Unknown") return "Wi-Fi is not connected";
+        string s = $"{l.Ssid}, {l.Band}, {l.TransmitRateMbps:F0} Mbps";
+        if (l.Band.StartsWith("2.4")) return s + ". This is slow: set the phone hotspot to 5 GHz.";
+        // On battery, Windows puts Wi-Fi in power saving, which halved PC to phone speed when measured.
+        return SystemParameters.PowerLineStatus == PowerLineStatus.Offline ? s + ". On battery: plug in the charger for full sending speed." : s;
+    }
+
+    // Choosing files
+    private void Add(IEnumerable<string> paths)
+    {
+        foreach (var p in paths.Where(p => _files.All(f => f.Path != p)))
+            if (Directory.Exists(p)) _files.Add(new FileRow(p, System.IO.Path.GetFileName(p.TrimEnd('\\')) is { Length: > 0 } n ? n : p, "Folder"));
+            else if (File.Exists(p)) _files.Add(new FileRow(p, System.IO.Path.GetFileName(p), Size(new FileInfo(p).Length)));
+        ShowFiles();
+    }
+    private void ShowFiles()
+    {
+        TxtDropHint.Visibility = _files.Count == 0 ? Visibility.Visible : Visibility.Collapsed; BtnClear.Visibility = _files.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        TxtFiles.Text = _files.Count == 0 ? "Files to send" : $"Files to send ({_files.Count})";
+    }
+    private void BtnFiles_Click(object s, RoutedEventArgs e) { var d = new OpenFileDialog { Multiselect = true }; if (d.ShowDialog(this) == true) Add(d.FileNames); }
+    private void BtnFolder_Click(object s, RoutedEventArgs e) { var d = new OpenFolderDialog { Multiselect = true }; if (d.ShowDialog(this) == true) Add(d.FolderNames); }
+    private void BtnClear_Click(object s, RoutedEventArgs e) { _files.Clear(); ShowFiles(); }
+    private void Window_DragOver(object s, DragEventArgs e) { e.Effects = !_busy && e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None; e.Handled = true; }
+    private void Window_Drop(object s, DragEventArgs e) { if (!_busy && e.Data.GetData(DataFormats.FileDrop) is string[] p) Add(p); }
+    private void BtnSaveDir_Click(object s, RoutedEventArgs e) { var d = new OpenFolderDialog(); if (d.ShowDialog(this) == true) { _set.SaveDir = d.FolderName; _set.Save(); ShowSaveDir(); } }
+    private void ShowSaveDir() => TxtSaveDir.Text = "Saving to " + _set.SaveDir;
+
+    // Sending
+    private async void BtnSend_Click(object s, RoutedEventArgs e)
+    {
+        if (_busy || ((FrameworkElement)s).DataContext is not PeerRow row) return;
+        if (_files.Count == 0) { BtnFiles_Click(s, e); if (_files.Count == 0) return; }
+        var paths = _files.Select(f => f.Path).ToArray();
+        await Run(row.Peer, async (tx, ct) =>
+        {
+            using var src = await Task.Run(() => new DiskSource(paths), ct);
+            Work("Waiting for " + row.Name, $"{Count(src.Files.Count)}, {Size(src.Files.Sum(f => f.Size))}. Accept it on the other device.", code: "······");
+            var r = await tx.SendAsync(src, _set.Streams, ct);
+            _files.Clear(); ShowFiles(); Finish("Sent to " + row.Name, $"{Count(src.Files.Count)}, {Size(r.Bytes)} in {r.Seconds:F1} s", r.MBps);
+        });
+    }
+
+    private async void BtnSpeed_Click(object s, RoutedEventArgs e)
+    {
+        if (_busy || ((FrameworkElement)s).DataContext is not PeerRow row) return;
+        await Run(row.Peer, async (tx, ct) =>
+        {
+            Work("Speed test with " + row.Name, "Accept it on the other device. It takes about 50 seconds and saves nothing.", code: "······");
+            var r = await tx.SpeedTestAsync(new[] { 2, 4, 6, 8, 12 }, 4, ct); _set.Streams = TransferSender.Best(r); _set.Save();
+            Finish("Speed test finished", string.Join("\n", r.Select(p => $"{p.Streams} streams: {p.MBps:F0} MB/s")) + $"\nHyperSend will use {_set.Streams} streams when sending from this PC.", r.Max(p => p.MBps));
+        });
+    }
+
+    private async Task Run(Peer peer, Func<TransferSender, CancellationToken, Task> job)
+    {
+        _busy = true; _receiving = false; _sending = new CancellationTokenSource(); var ct = _sending.Token;
+        var tx = new TransferSender(peer.Host, Environment.MachineName, peer.Port) { OnCode = c => Ui(() => WorkCode.Text = c), OnProgress = OnProgress };
+        try { await job(tx, ct); }
+        catch (OperationCanceledException) { Home(); }
+        catch (Exception ex) { Problem(ex.Message); }
+        finally { _sending = null; }
+    }
+
+    // Receiving
+    public async Task<bool> OnOfferAsync(IncomingOffer o, CancellationToken ct)
+    {
+        var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool free = await Dispatcher.InvokeAsync(() =>
+        {
+            if (_busy) return false;
+            _busy = _receiving = true; _answer = answer;
+            string what = o.IsSpeedTest ? "Nothing is saved during a speed test." : $"{(o.Files.Count == 1 ? o.Files[0].Path : Count(o.Files.Count))}, {Size(o.TotalBytes)}";
+            Work(o.IsSpeedTest ? $"{o.DeviceName} wants to run a speed test" : $"{o.DeviceName} wants to send you files", what, o.Code, accept: true);
+            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal; Activate(); return true;
+        });
+        if (!free) return false;
+        using var reg = ct.Register(() => answer.TrySetResult(false));
+        return await answer.Task;
+    }
+    private void BtnAccept_Click(object s, RoutedEventArgs e) { BtnAccept.Visibility = Visibility.Collapsed; BtnStop.Content = "Cancel"; WorkTitle.Text = "Receiving"; _answer?.TrySetResult(true); }
+
+    private long _shown;
+    public void OnProgress(Progress2 p)
+    {
+        long now = Environment.TickCount64; if (now - Interlocked.Read(ref _shown) < 150) return; Interlocked.Exchange(ref _shown, now);
+        Ui(() =>
+        {
+            if (!_busy) return;
+            CodeBox.Visibility = BtnAccept.Visibility = Visibility.Collapsed; SpeedBox.Visibility = Visibility.Visible;
+            WorkSpeed.Text = $"{p.CurrentMBps:F0} MB/s"; WorkBar.IsIndeterminate = p.Total == 0; if (p.Total > 0) WorkBar.Value = (double)p.Done / p.Total;
+            double left = p.AverageMBps > 0.1 ? (p.Total - p.Done) / 1e6 / p.AverageMBps : 0;
+            WorkStats.Text = p.Total == 0 ? $"Average {p.AverageMBps:F0} MB/s" : $"{Size(p.Done)} of {Size(p.Total)}, average {p.AverageMBps:F0} MB/s, {(left < 90 ? $"{left:F0} s" : $"{left / 60:F0} min")} left";
+        });
+    }
+    public void OnFinished(IncomingOffer o, TransferResult r) => Ui(() =>
+    {
+        if (o.IsSpeedTest) Finish("Speed test finished", "Details are on the other device.", r.MBps);
+        else { Finish("Received from " + o.DeviceName, $"{Count(r.SavedPaths.Count)}, {Size(r.Bytes)} in {r.Seconds:F1} s", r.MBps); BtnOpen.Visibility = Visibility.Visible; }
+    });
+    public void OnFailed(string m) => Ui(() => { if (_receiving) Problem(m); });
+
+    // One panel, four states
+    private void Work(string title, string detail, string? code, bool accept = false)
+    {
+        HomePanel.Visibility = Visibility.Collapsed; WorkPanel.Visibility = Visibility.Visible; WorkTitle.Text = title; WorkDetail.Text = detail;
+        CodeBox.Visibility = code == null ? Visibility.Collapsed : Visibility.Visible; WorkCode.Text = code ?? ""; SpeedBox.Visibility = BtnOpen.Visibility = Visibility.Collapsed;
+        BtnAccept.Visibility = accept ? Visibility.Visible : Visibility.Collapsed; BtnStop.Content = accept ? "Decline" : "Cancel"; _done = false;
+    }
+    private bool _done;
+    private void Finish(string title, string detail, double mbps)
+    {
+        Work(title, detail, null); SpeedBox.Visibility = Visibility.Visible; WorkBar.IsIndeterminate = false; WorkBar.Value = 1; WorkSpeed.Text = $"{mbps:F0} MB/s"; WorkStats.Text = "Average speed";
+        BtnStop.Content = "Done"; _done = true; _busy = false;
+    }
+    private void Problem(string m) { Work("Transfer stopped", m, null); BtnStop.Content = "Close"; _done = true; _busy = false; }
+    private void Home() { WorkPanel.Visibility = Visibility.Collapsed; HomePanel.Visibility = Visibility.Visible; _busy = _receiving = false; }
+    private void BtnStop_Click(object s, RoutedEventArgs e)
+    {
+        if (_done) { Home(); return; }
+        if (_answer is { Task.IsCompleted: false }) { _answer.TrySetResult(false); Home(); return; }
+        if (_receiving) _server?.CancelCurrent(); else _sending?.Cancel();
+    }
+    private void BtnOpen_Click(object s, RoutedEventArgs e) { Directory.CreateDirectory(_set.SaveDir); Process.Start(new ProcessStartInfo(_set.SaveDir) { UseShellExecute = true }); }
+
+    private void Window_Closing(object? s, CancelEventArgs e)
+    {
+        if (_busy && MessageBox.Show(this, "A transfer is running. Stop it and close?", "HyperSend", MessageBoxButton.YesNo) != MessageBoxResult.Yes) { e.Cancel = true; return; }
+        _life.Cancel(); _sending?.Cancel(); _answer?.TrySetResult(false); _server?.Dispose(); _discovery?.Dispose();
+    }
+
+    private void Ui(Action a) => Dispatcher.BeginInvoke(a);
+    private static string Count(int n) => n == 1 ? "1 file" : $"{n} files";
+    private static string Size(long b) => b < 1000 ? $"{b} B" : b < 1_000_000 ? $"{b / 1e3:F0} KB" : b < 1_000_000_000 ? $"{b / 1e6:F1} MB" : $"{b / 1e9:F2} GB";
 }

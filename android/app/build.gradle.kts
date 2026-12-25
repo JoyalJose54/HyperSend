@@ -9,12 +9,19 @@ android {
 
     defaultConfig {
         applicationId = "com.hypersend"
-        minSdk = 29
+        minSdk = 30
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 3
+        versionName = "2.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    buildTypes {
+        release {
+            // Not debuggable, so Android compiles it fully. Signed with the local debug key for sideloading.
+            signingConfig = signingConfigs.getByName("debug")
+        }
     }
 
     buildFeatures {
