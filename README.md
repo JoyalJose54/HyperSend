@@ -1,212 +1,126 @@
-# ⚡ HyperSend
+# HyperSend
 
-<div align="center">
-
-![HyperSend Banner](https://img.shields.io/badge/HyperSend-v1.0.0-00E5FF?style=for-the-badge&logo=fastapi&logoColor=white)
 [![Windows](https://img.shields.io/badge/Windows-11-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://microsoft.com)
-[![Android](https://img.shields.io/badge/Android-14%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://android.com)
-[![Wi-Fi 6](https://img.shields.io/badge/Wi--Fi_6-802.11ax_5GHz-FF6D00?style=for-the-badge&logo=wifi&logoColor=white)](https://wi-fi.org)
-[![Security](https://img.shields.io/badge/Security-AES--256--GCM-critical?style=for-the-badge&logo=auth0&logoColor=white)](#-security-architecture--hardening-audit)
+[![Android](https://img.shields.io/badge/Android-10%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://android.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](LICENSE)
 
-<br/>
+**Fast, encrypted file transfer between an Android phone and a Windows PC over the phone's own hotspot. No internet, account or cloud.**
 
-**Ultra-High-Speed Wireless Peer-to-Peer File Transfer System over Ad-Hoc 5 GHz Wi-Fi 6 (802.11ax)**  
-*Engineered to exceed physical network ceilings between Samsung Galaxy S23 FE and Windows 11.*
+## Features
 
-[Features](#-key-features) • [Benchmarks](#-performance-benchmarks) • [Architecture](#-architecture--deep-dive) • [Security Audit](#-security-architecture--hardening-audit) • [Quick Start](#-quick-start-guide)
+- **Windows app** (.NET 8, WPF) with drag and drop, and an **Android app** (Kotlin, Jetpack Compose) with a file picker.
+- **Send in both directions**, with a six-digit PIN and the device address shown on screen.
+- **Six parallel TCP streams** fed from a shared work queue, so a slow stream doesn't hold up the others.
+- **AES-256-GCM encryption** with an integrity check on every chunk and a separate key for each stream.
+- **Live speed and progress** dashboard on both devices, with a summary at the end.
+- **Background transfers on Android** through a foreground service that keeps the Wi-Fi and processor awake.
+- **Command-line tool** for benchmarks, loopback tests and checking the link.
+- **Checks on incoming data:** session and stream numbers, chunk size, file offsets, timeouts and safe file paths.
+- **Firewall setup script** for Windows.
 
-</div>
+The engine library also contains tested code for resuming transfers and SHA-256 file checks. The apps don't use these yet.
 
----
+## Measured speed
 
-## 📊 Performance Benchmarks
+2 GB transfers between a Samsung Galaxy S23 FE (5 GHz Wi-Fi 6 hotspot) and a Windows 11 laptop with an Intel AX211 card:
 
-HyperSend directly saturates the physical 802.11ax wireless medium, beating standard file sharing protocols (Quick Share, AirDrop, SMB) by utilizing custom multi-stream socket scaling and zero-copy hardware encryption.
+| Direction | Not encrypted | Encrypted (AES-256-GCM) |
+| :--- | :---: | :---: |
+| Phone to laptop | **93.13 MB/s** | 68.62 MB/s |
+| Laptop to phone | 77.75 MB/s | **89.44 MB/s** |
 
-```
-                    WIRELESS THROUGHPUT (ENCRYPTED)
-Phone ➔ Laptop  ██████████████████████████████████████ 93.13 MB/s  (Target: ≥90 MB/s)
-Laptop ➔ Phone  ███████████████████████████████████ 89.44 MB/s     (Target: ≥65 MB/s)
-iperf3 Physical ████████████████████████████████████████ 110 MB/s  (Theoretical Ceiling)
-```
+- These are single recorded runs. Wi-Fi speed changes between runs, which is why one encrypted result is higher than its unencrypted one.
+- The phone-to-laptop encrypted result was recorded before the later Android encryption improvements. It has not been measured again in this repository.
+- Raw link speed measured with `iperf3` was about 110 MB/s (phone to laptop) and 78 MB/s (laptop to phone).
 
-| Direction | Physical Ceiling (`iperf3`) | HyperSend Target | HyperSend Measured (AES-256-GCM) | % of Ceiling | Status |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Phone ➔ Laptop** | ~110 MB/s (878 Mbps) | **≥ 90 MB/s** | **93.13 MB/s** (745 Mbps) | **84.7%** | 🏆 **TARGET EXCEEDED** |
-| **Laptop ➔ Phone** | ~78 MB/s (623 Mbps) | **≥ 65 MB/s** | **89.44 MB/s** (715 Mbps) | **114.7%** | 🏆 **TARGET EXCEEDED** |
+Details: [baseline](docs/M1_BASELINE.md), [stream tuning](docs/M2_SWEEP_RESULTS.md), [encryption](docs/M3_ENCRYPTION_REPORT.md).
 
-> *Test Rig: Samsung Galaxy S23 FE (Exynos 2200 / Snapdragon 8 Gen 1) + Intel Wi-Fi 6E AX211 (160MHz) on Windows 11. 100% offline peer-to-peer connection over direct 5 GHz Wi-Fi 6 Mobile Hotspot.*
+## What made it faster
 
----
+| Change | Laptop to phone |
+| :--- | :---: |
+| Four streams, each with a fixed part of the file | 48.28 MB/s |
+| Shared work queue of 2 MB chunks | 51.31 MB/s |
+| Six streams | 55.39 MB/s |
+| 4 MB receive buffer set *before* `bind()`, header and data sent together | **77.75 MB/s** |
 
-## ✨ Key Features
+The receive buffer mattered most. TCP agrees its window size when the connection opens, so setting a larger buffer afterwards has little effect. On Android, encryption uses direct memory buffers to avoid garbage-collection pauses.
 
-- **🚀 Quick Share Experience:** Seamless Quick Share-style interface on both Windows (.NET 8 WPF) and Android (Jetpack Compose).
-- **🔄 Automatic Role Detection:** Devices automatically recognize sender and receiver states with zero configuration.
-- **⚡ Dynamic 6-Stream Work Queue:** Dispatches 2 MB–4 MB chunks across 6 parallel TCP connections, completely eliminating wireless frame aggregation stalls.
-- **🔐 Military-Grade Encryption:** Full hardware-accelerated **AES-256-GCM** encryption with per-chunk AEAD authentication and **PBKDF2/HKDF** key derivation.
-- **📁 Small-File Bundling (< 1 MB):** Aggregates thousands of tiny files into contiguous 4 MB streams, bypassing per-file TCP handshakes and achieving full wire saturation on code repos.
-- **🛡️ Air-Gapped Security:** Zero cloud relays, zero external accounts, zero tracking. Operates directly on the physical radio link.
-
----
-
-## 🏗️ Architecture & Deep-Dive
-
-HyperSend achieves wire-speed transfers through four critical systems-level innovations:
-
-```
-┌────────────────────────────────────────────────────────────────────────┐
-│                          HYPERSEND CORE ENGINE                         │
-├────────────────────────────────────────────────────────────────────────┤
-│                                                                        │
-│  [Source Files] ──> [Bundle Packer] ──> [Chunk Work Queue]             │
-│                                                 │                      │
-│         ┌───────────────────────────────────────┴───────────────┐      │
-│         ▼                       ▼                               ▼      │
-│   [Stream 1 (TCP)]        [Stream 2 (TCP)]        ...     [Stream 6]   │
-│   ├─ HKDF Key 1           ├─ HKDF Key 2                   ├─ HKDF Key 6│
-│   ├─ Monotonic Nonce      ├─ Monotonic Nonce              ├─ Monotonic │
-│   └─ AES-256-GCM          └─ AES-256-GCM                  └─ AES-256   │
-│         │                       │                               │      │
-│         └───────────────────────┬───────────────────────────────┘      │
-│                                 ▼                                      │
-│                  [802.11ax 5 GHz Wireless Link]                        │
-│                                 ▼                                      │
-│                 [RFC 1323 4 MB TCP Window Scale]                       │
-│                                 ▼                                      │
-│                  [Direct Off-Heap Chunk Reassembly]                    │
-│                                 ▼                                      │
-│               [Path Sanitizer] ──> [Target Storage]                    │
-└────────────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart LR
+    F[File] --> Q[Work queue of 2 MB chunks]
+    Q --> S1[Stream 1: AES-GCM]
+    Q --> S2[Stream 2: AES-GCM]
+    Q --> S6[... Stream 6]
+    S1 --> R[Check and decrypt]
+    S2 --> R
+    S6 --> R
+    R --> W[Write at the right position]
 ```
 
-### 1. RFC 1323 Pre-Bind Window Scale Fix
-Standard socket implementations set `SO_RCVBUF` after calling `bind()`, which silently fails to negotiate the RFC 1323 TCP Window Scale option in the initial SYN/SYN-ACK handshake on Linux and Android kernels. HyperSend enforces `SO_RCVBUF = 4MB` **pre-bind**, lifting TCP throughput from ~48 MB/s to **89.4+ MB/s**.
+More detail: [architecture](docs/ARCHITECTURE.md) and [protocol](protocol/PROTOCOL.md).
 
-### 2. Conscrypt Direct Off-Heap Native Cryptography
-By leveraging Conscrypt / BoringSSL native direct memory buffers (`ByteBuffer.allocateDirect`), chunks are encrypted and decrypted directly in off-heap memory, bypassing the Android JVM Garbage Collector entirely and eliminating micro-stutters during multi-gigabyte transfers.
+## Use it
 
-### 3. Trigonometric Progress Sweep & Vector Dashboard
-Both Android and Windows interfaces calculate the live transfer sweep arc dynamically using trigonometry ($x = r \cdot \cos\theta, y = r \cdot \sin\theta$) overlaid with live throughput sampling ($MB/s = \Delta \text{bytes} / \Delta t$) refreshed every 250 ms.
+**Phone hotspot settings for the best speed (Samsung):** 5 GHz band, "Support Wi-Fi 6" on, power saving off, Wi-Fi sharing off. Then connect the PC to the hotspot.
 
----
-
-## 🔒 Security Architecture & Hardening Audit
-
-A comprehensive defensive security audit was conducted to harden HyperSend against local network threats:
-
-| Threat Vector | Severity | Vulnerability Mechanism | Defensive Remediation |
-| :--- | :---: | :--- | :--- |
-| **Session Hijacking** | **High** | Rogue stream injecting chunks from other sessions | **Session ID Verification:** Preambles strictly assert 64-bit session ID matches before accepting streams. |
-| **Stream Desync** | **Medium** | Out-of-bounds Stream IDs corrupting HKDF state | **Range Clamping:** Stream IDs strictly verified within $[1 \dots \text{streamCount}]$. |
-| **Zip-Bomb / Disk Exhaustion** | **High** | Malicious `NonceOrOffset` creating sparse-file bombs | **Offset Bounds Check:** Verifies $\text{offset} + \text{len} \le \text{totalExpectedBytes}$ before writing. |
-| **OOM / Buffer Overflow DoS** | **High** | Attacker sending oversized `payloadLength` | **Payload Clamping:** Strict upper ceiling ($4\text{ MB} + \text{Tag} + 64\text{ KB}$) rejects anomalous frames. |
-| **Connection Starvation** | **Medium** | Malicious peer opening connection without sending | **Watchdog Timers:** Explicit 30-second send/receive socket timeouts on all channels. |
-| **Directory Traversal** | **High** | Escaping root via `..`, absolute paths, or UNC shares | **Strict Path Sanitizer:** Blocks relative escapes, illegal characters, and Windows reserved names (`CON`, `PRN`, `NUL`, etc.). |
-| **Tamper Detection** | **Critical**| In-flight bit flips or packet truncation | **AEAD Tag Verification:** 128-bit authentication tag verified before writing chunk to disk. |
-
----
-
-## 🚀 Quick Start Guide
-
-### 📱 1. Mobile Hotspot Optimal Setup (Samsung Galaxy)
-To unlock **>90 MB/s** throughput over 802.11ax:
-1. Open **Settings ➔ Connections ➔ Mobile Hotspot and Tethering ➔ Mobile Hotspot**.
-2. Tap **Configure**:
-   - **Band:** Select **`5 GHz preferred`**.
-   - Under **Advanced**:
-     - **Support Wi-Fi 6:** **`ON`** (Enables 802.11ax 1024-QAM).
-     - **Power saving mode:** **`OFF`**.
-     - **Wi-Fi sharing:** **`OFF`**.
-3. Connect your Windows 11 laptop to this Hotspot.
-
----
-
-### 💻 2. Windows Desktop Setup
-
-#### Launch GUI App
-Double-click [**`hypersend-ui.bat`**](hypersend-ui.bat) or run the standalone binary:
-```powershell
-.\bin\HyperSend.UI.exe
-```
-* **Sending to Phone:** Click **"Send to Phone"**, drag & drop files, enter the 6-digit PIN shown on the phone, and click **"Connect & Send"**.
-* **Receiving from Phone:** Click **"Receive from Phone"**. The app displays your 6-digit PIN and your PC IP.
-
-#### Standalone CLI Benchmark
-```powershell
-# Run encrypted benchmark sender (2 GB)
-.\hypersend client --ip auto --streams 6 --pin 123456 --bytes 2GB
-
-# Listen as encrypted receiver
-.\hypersend server --streams 6 --pin 123456
-
-# Inspect link health and 5 GHz Wi-Fi 6 status
-.\hypersend discover
-```
-
----
-
-### 📱 3. Android Installation
-
-1. The compiled APK is located at:
-   ```
-   android/app/build/outputs/apk/debug/app-debug.apk
-   ```
-2. Install via ADB:
-   ```powershell
-   adb install -r android/app/build/outputs/apk/debug/app-debug.apk
-   ```
-3. Open **HyperSend** on your phone:
-   - **Receive Mode:** Tap **"Receive Files"** to view your 6-digit PIN and phone IP. Received files are saved to `Downloads/HyperSend`.
-   - **Send Mode:** Tap **"Send Files"**, tap **"+ Add Files"** to pick photos/videos, enter the PIN from your laptop, and tap **"Connect & Send"**.
-
----
-
-## 🧪 Verification & Test Suite
-
-The project includes an exhaustive xUnit test suite for Windows and unit tests for Android:
+**Windows** (needs the [.NET 8 SDK](https://dotnet.microsoft.com/download))
 
 ```powershell
-# Run Windows .NET 8 test suite
+git clone https://github.com/JoyalJose54/HyperSend.git
+cd HyperSend
+dotnet run -c Release --project windows/HyperSend.UI
+```
+
+If the phone can't reach the PC, run `scripts\setup_firewall.bat` as administrator.
+
+**Android** (10 or newer)
+
+```powershell
+cd android
+.\gradlew assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+**Send a file:** open the receiving device first and note its PIN and address. On the sender, choose the files, enter the PIN and connect. Received files go to `Downloads/HyperSend`.
+
+**Command line**
+
+```powershell
+dotnet run -c Release --project windows/HyperSend.Benchmark -- discover
+dotnet run -c Release --project windows/HyperSend.Benchmark -- server --streams 6 --pin 123456
+dotnet run -c Release --project windows/HyperSend.Benchmark -- client --ip auto --streams 6 --pin 123456 --bytes 2GB
+```
+
+## Tests
+
+```powershell
 dotnet test windows/HyperSend.Tests
 ```
 
-```
-Passed!  - Failed: 0, Passed: 48, Skipped: 0, Total: 48, Duration: 14 s (net8.0)
-```
+The Windows suite covers the transfer engine, encryption, tampered and oversized data, path safety, bundling and resume code. The last recorded run passed 48 of 48. Android has its own unit tests in `android/app/src/test`.
 
-Tests cover:
-- ✅ **Baseline & Chunk Engine:** Multi-stream work queue distribution, preamble serialization.
-- ✅ **Cryptographic Primitives:** AES-256-GCM AEAD, HKDF stream key derivation, PBKDF2 PIN pairing.
-- ✅ **Security Hardening & Fuzzing:** Session ID tampering, bit-flip corruption, stream ID range checks, oversized payload DoS, out-of-bounds offset bounds checking.
-- ✅ **Path Traversal & Bundling:** Windows reserved device names, UNC / absolute path rejection, directory bundling and unpacking.
+## Known limitations
 
----
+- Received files are saved as `HyperSend_<date>.dat`, so rename them afterwards. Send one file at a time.
+- Folders are packed for sending but not unpacked by the receiving app.
+- **Security:** the key comes only from the six-digit PIN and a fixed salt, and repeated transfers with the same PIN reuse keys. This is fine for trying the app on your own hotspot, but don't use it for sensitive files or on shared networks.
 
-## 📁 Repository Structure
+## Project structure
 
 ```
 HyperSend/
-├── android/                         # Android application (Kotlin + Jetpack Compose)
-│   ├── app/src/main/java/com/hypersend/
-│   │   ├── engine/                  # Conscrypt AES-GCM engine & chunk work queue
-│   │   ├── service/                 # Foreground transfer service (WakeLock + Wi-Fi Lock)
-│   │   └── ui/                      # Quick Share Jetpack Compose screens
-│   └── build.gradle.kts
-├── windows/                         # Windows application (.NET 8 C# + WPF)
-│   ├── HyperSend.Core/              # High-performance async socket engine
-│   ├── HyperSend.UI/                # Quick Share WPF desktop application
-│   └── HyperSend.Tests/             # 48-test comprehensive verification suite
-├── protocol/                        # Binary framing specification & chunk protocol
-├── scripts/                         # Automated firewall configuration scripts
-├── hypersend.bat                    # CLI tool launcher
-├── hypersend-ui.bat                 # Desktop GUI launcher
-└── README.md                        # Documentation & performance specifications
+├── android/                   # Kotlin and Jetpack Compose app
+├── windows/
+│   ├── HyperSend.Core/        # Transfer and encryption engine
+│   ├── HyperSend.UI/          # WPF desktop app
+│   ├── HyperSend.Benchmark/   # Command-line tool
+│   └── HyperSend.Tests/       # xUnit tests
+├── protocol/                  # Protocol and shared test vectors
+├── docs/                      # Architecture and measurements
+└── scripts/                   # Firewall setup
 ```
 
----
+## License
 
-## 📄 License
-
-This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for details.
+[MIT](LICENSE)
